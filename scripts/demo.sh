@@ -91,12 +91,79 @@ wait_state "next(c for c in s['checks'] if c['id']=='$OLD')['stale'] is True" 40
 wait_state "next(x for x in s['stations'] if x['id']=='A')['status']=='ready'" 40
 echo "旧自检 $OLD 被标记 stale 忽略；A 由重置新自检恢复 ready"
 
+say "场景四：双工位留包互备 + 故障留待补备 + 恢复后从原包补备"
+post /api/stations/A/fault '{"enabled":false}' >/dev/null
+post /api/stations/B/fault '{"enabled":false}' >/dev/null
+post /api/stations/A/mode '{"mode":"fast"}' >/dev/null
+post /api/stations/B/mode '{"mode":"fast"}' >/dev/null
+for SID in A B; do
+  if get /api/state | "$PY" -c "import sys,json; s=json.load(sys.stdin); sys.exit(0 if next(x for x in s['stations'] if x['id']=='$SID')['status']=='ready' else 1)"; then
+    echo "$SID 已就绪"
+  else
+    post "/api/stations/$SID/reset" '{}' >/dev/null
+    wait_state "next(x for x in s['stations'] if x['id']=='$SID')['status']=='ready'"
+    echo "$SID 已重置恢复"
+  fi
+done
+
+T4A=$(post /api/tasks '{"sample":"ok","target":"A","dual_keep":true}' | "$PY" -c "import sys,json; print(json.load(sys.stdin)['task']['id'])")
+echo "留包任务 $T4A：A 出包后自动复制到 B"
+wait_state "next(t for t in s['tasks'] if t['id']=='$T4A')['status']=='succeeded'"
+wait_state "next(b for b in s['backups'] if b['task_id']=='$T4A')['state']=='verified'"
+BK4A=$(get /api/state | "$PY" -c "import sys,json; s=json.load(sys.stdin); b=next(b for b in s['backups'] if b['task_id']=='$T4A'); print(b['id'])")
+echo "$BK4A 双备完成："
+get /api/state | "$PY" -c "
+import sys,json
+s=json.load(sys.stdin); b=next(b for b in s['backups'] if b['id']=='$BK4A')
+print('  ', b['origin_name'], '->', b['target_name'], b['state_label'], 'sha_match=', b['sha_match'], b['size_bytes'], 'B')
+print('   副本路径:', b['replica_path'])"
+
+T4B=$(post /api/tasks '{"sample":"ok","target":"B","dual_keep":true}' | "$PY" -c "import sys,json; print(json.load(sys.stdin)['task']['id'])")
+T4C=$(post /api/tasks '{"sample":"ok","target":"A","dual_keep":true}' | "$PY" -c "import sys,json; print(json.load(sys.stdin)['task']['id'])")
+echo "并行提交双向互备任务 $T4B(B->A) / $T4C(A->B)"
+wait_state "all(next(t for t in s['tasks'] if t['id']==x)['status']=='succeeded' for x in ('$T4B','$T4C'))"
+wait_state "all(next(b for b in s['backups'] if b['task_id']==x)['state']=='verified' for x in ('$T4B','$T4C'))"
+echo "两工位同时出包双向互备均字节一致"
+
+post /api/stations/B/fault '{"enabled":true}' >/dev/null
+T4D=$(post /api/tasks '{"sample":"ok","target":"A","dual_keep":true}' | "$PY" -c "import sys,json; print(json.load(sys.stdin)['task']['id'])")
+echo "开启 B 故障后提交留包任务 $T4D（首包在 A，副本目标 B）"
+wait_state "next(t for t in s['tasks'] if t['id']=='$T4D')['status']=='succeeded'"
+wait_state "next(x for x in s['stations'] if x['id']=='B')['status']=='isolated'"
+wait_state "next(b for b in s['backups'] if b['task_id']=='$T4D')['state']=='waiting'"
+BK4D=$(get /api/state | "$PY" -c "import sys,json; s=json.load(sys.stdin); print(next(b for b in s['backups'] if b['task_id']=='$T4D')['id'])")
+echo "$BK4D 副本失败联动 B 自检并隔离，留包待补原因："
+get /api/state | "$PY" -c "import sys,json; s=json.load(sys.stdin); b=next(b for b in s['backups'] if b['id']=='$BK4D'); print('  ', b['pending_reason'])"
+
+T4E=$(post /api/tasks '{"sample":"ok","target":"A"}' | "$PY" -c "import sys,json; print(json.load(sys.stdin)['task']['id'])")
+wait_state "next(t for t in s['tasks'] if t['id']=='$T4E')['status']=='succeeded'"
+echo "B 不可用期间原工位 A 普通任务 $T4E 照常成功"
+
+CODE409=$(curl -sS -o /tmp/ci-bk4d-409.json -w '%{http_code}' -X POST "$BASE/api/backups/$BK4D/replica" -H 'Content-Type: application/json' -d '{}')
+echo "恢复前补备被拒 HTTP $CODE409：$(cat /tmp/ci-bk4d-409.json)"
+rm -f /tmp/ci-bk4d-409.json
+
+post /api/stations/B/fault '{"enabled":false}' >/dev/null
+post /api/stations/B/reset '{}' >/dev/null
+echo "已关闭 B 故障并重置，等待新自检通过……"
+wait_state "next(x for x in s['stations'] if x['id']=='B')['status']=='ready'" 40
+wait_state "next(b for b in s['backups'] if b['id']=='$BK4D')['can_supplement'] is True" 10
+post "/api/backups/$BK4D/replica" '{}' >/dev/null
+echo "值班员对 $BK4D 从原包补备（不重跑构建）"
+wait_state "next(b for b in s['backups'] if b['id']=='$BK4D')['state']=='verified'" 30
+get /api/state | "$PY" -c "
+import sys,json
+s=json.load(sys.stdin); b=next(b for b in s['backups'] if b['id']=='$BK4D')
+print('  补备完成:', b['state_label'], 'attempts=', b['attempts'], 'sha_match=', b['sha_match'], b['size_bytes'], 'B')
+print('  副本路径:', b['replica_path'])"
+
 say "完成。当前工位快照："
 get /api/state | "$PY" -c "
 import sys,json
 s=json.load(sys.stdin)
 for x in s['stations']:
     print(f\"  {x['name']}: {x['status_label']} epoch=#{x['epoch']} fault={x['disk_fault']} slot_busy={x['slot_busy']} q={x['queue_depth']} stats={x['stats']}\")
+print('  留包:', {b['id']: (b['state_label'], b['origin_station_id']+'->'+b['target_station_id'], b['sha_match']) for b in s['backups'][-6:]})
 print('  计数:', s['counts'])
 "
 echo

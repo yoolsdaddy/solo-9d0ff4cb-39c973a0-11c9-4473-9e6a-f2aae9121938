@@ -114,6 +114,11 @@
     $("#badge-pending").textContent = c.tasks_pending;
     $("#badge-pending").className = `badge ${c.tasks_pending ? "badge-warn" : ""}`;
     $("#badge-tasks").textContent = c.tasks_total;
+    const bkBadge = $("#badge-backups");
+    if (bkBadge) {
+      bkBadge.textContent = c.backups_total || 0;
+      bkBadge.className = `badge ${c.backups_waiting ? "badge-warn" : c.backups_verified ? "badge-ok" : ""}`;
+    }
     $("#badge-checks").textContent = c.checks_total;
     $("#badge-checks").className = `badge ${c.checks_stale ? "badge-ok" : ""}`;
     $("#badge-dispatches").textContent = state.dispatches.length;
@@ -175,6 +180,8 @@
           <span>自检通过 <b>${s.stats.checks_pass}</b></span>
           <span>自检失败 <b>${s.stats.checks_fail}</b></span>
           <span>隔离 <b>${s.stats.isolates}</b></span>
+          <span>留包副本成功 <b>${s.stats.backup_copies_ok ?? 0}</b></span>
+          <span>留包副本失败 <b>${s.stats.backup_copies_failed ?? 0}</b></span>
         </div>
 
         <div class="ctrl-grid">
@@ -270,6 +277,7 @@
   function renderActivePane() {
     if (activeTab === "pending") renderPending();
     else if (activeTab === "tasks") renderTasks();
+    else if (activeTab === "backups") renderBackups();
     else if (activeTab === "checks") renderChecks();
     else if (activeTab === "dispatches") renderDispatches();
     else renderEvents();
@@ -298,6 +306,24 @@
       </tr>`).join("");
   }
 
+  function backupPillClass(b) {
+    return {
+      verified: "succeeded", queued: "running", running: "running", waiting: "pending",
+    }[b.state] || "pending";
+  }
+
+  function backupLine(t) {
+    if (!t.backup_id) return "";
+    const b = state.backups.find((x) => x.id === t.backup_id);
+    if (!b) return `<div class="muted" style="margin-top:3px">双备留包 <span class="mono">${escapeHtml(t.backup_id)}</span></div>`;
+    const label = b.state === "verified"
+      ? `留包 ${b.id} 已双备 ✓`
+      : b.state === "waiting"
+        ? `留包 ${b.id} 待补备`
+        : `留包 ${b.id} ${b.state_label}`;
+    return `<div style="margin-top:4px"><button type="button" class="bk-link" data-goto-backup="${escapeHtml(b.id)}" title="查看双备留包明细">${pill(backupPillClass(b), label)}</button></div>`;
+  }
+
   function renderTasks() {
     const tbody = $("#tbody-tasks");
     tbody.innerHTML = state.tasks.slice(0, 80).map((t) => {
@@ -309,14 +335,69 @@
       const span = t.finished_at ? `${fmtTime(t.created_at)} → ${fmtTime(t.finished_at)}` : fmtTime(t.created_at);
       return `
       <tr>
-        <td><span class="mono cell-strong">${escapeHtml(t.id)}</span></td>
+        <td><span class="mono cell-strong">${escapeHtml(t.id)}</span>${t.dual_keep ? '<div class="dual-tag" title="提交时勾选了双工位留包">双备</div>' : ""}</td>
         <td>${escapeHtml(t.sample_label)}</td>
         <td>${t.station_name ? escapeHtml(t.station_name) : '<span class="muted">未分配</span>'}</td>
         <td>${pill(t.status, t.status_label)}
-            ${t.status === "failed" && t.trigger_check_id ? `<div class="muted" style="margin-top:3px">联动自检 <span class="mono">${escapeHtml(t.trigger_check_id)}</span></div>` : ""}</td>
+            ${t.status === "failed" && t.trigger_check_id ? `<div class="muted" style="margin-top:3px">联动自检 <span class="mono">${escapeHtml(t.trigger_check_id)}</span></div>` : ""}
+            ${backupLine(t)}</td>
         <td class="reason-cell">${detail}${t.exit_code !== null && t.exit_code !== undefined ? ` <span class="mono muted">exit=${t.exit_code}</span>` : ""}</td>
         <td class="mono muted" style="white-space:nowrap">${span}</td>
         <td><button class="btn btn-mini btn-outline" data-log="task:${t.id}">日志</button></td>
+      </tr>`;
+    }).join("");
+  }
+
+  function renderBackups() {
+    const tbody = $("#tbody-backups");
+    const rows = state.backups || [];
+    $("#empty-backups").classList.toggle("hidden", rows.length > 0);
+    tbody.innerHTML = rows.slice(0, 100).map((b) => {
+      const statePill = pill(backupPillClass(b), b.state_label);
+      let verifyCell;
+      if (b.state === "verified") {
+        verifyCell = `<div class="bk-ok">✓ 两份文件字节一致</div>
+          <div class="mono bk-hash">sha256:${escapeHtml((b.replica_sha256 || "").slice(0, 20))}…</div>
+          <div class="muted mono">${b.size_bytes ?? "?"} bytes</div>`;
+      } else if (b.state === "running" || b.state === "queued") {
+        verifyCell = `<span class="muted">副本复制${b.state === "running" ? "执行中" : "排队中"}（第 ${b.attempts} 次）…</span>`;
+      } else {
+        verifyCell = `<span class="muted">尚未完成字节核对（已尝试 ${b.attempts} 次）</span>`;
+      }
+      const reason = b.state === "verified"
+        ? '<span class="muted">—</span>'
+        : escapeHtml(b.pending_reason || b.blocker || "等待目标工位可接单");
+      const supplementBtn = b.state === "waiting"
+        ? `<button class="btn btn-mini ${b.can_supplement ? "btn-success" : "btn-outline"}"
+             data-supplement="${escapeHtml(b.id)}" ${b.can_supplement ? "" : "disabled"}
+             title="${escapeHtml(b.can_supplement ? "从原包重新复制到目标工位（不重跑构建）" : (b.blocker || "当前不满足补备条件"))}">从原包补备</button>`
+        : '<span class="muted">—</span>';
+      return `
+      <tr>
+        <td><span class="mono cell-strong">${escapeHtml(b.id)}</span>
+            <div class="muted" style="font-size:11px">第 ${b.attempts} 次复制</div></td>
+        <td><button type="button" class="bk-link mono" data-goto-task="${escapeHtml(b.task_id)}">${escapeHtml(b.task_id)}</button></td>
+        <td style="white-space:nowrap">${escapeHtml(b.origin_name)} <span class="bk-arrow">→</span> <b>${escapeHtml(b.target_name)}</b>
+            <div class="muted" style="font-size:11px">目标当前：${escapeHtml(b.target_status_label)}</div></td>
+        <td>${statePill}</td>
+        <td class="bk-path-cell">
+          <div class="bk-path" title="${escapeHtml(b.replica_path)}">
+            <span class="muted">副本：</span><span class="mono">${escapeHtml(b.replica_path)}</span>
+          </div>
+          <div class="bk-path" title="${escapeHtml(b.source_path)}">
+            <span class="muted">原包：</span><span class="mono">${escapeHtml(b.source_path)}</span>
+          </div>
+          <div style="margin-top:4px">${verifyCell}</div>
+        </td>
+        <td class="reason-cell bk-reason">${reason}
+          ${b.linked_check_id ? `<div class="muted" style="margin-top:3px">联动自检 <span class="mono">${escapeHtml(b.linked_check_id)}</span></div>` : ""}
+        </td>
+        <td>
+          <div class="reassign-group" style="flex-direction:column;align-items:flex-start;gap:5px">
+            ${supplementBtn}
+            <button class="btn btn-mini btn-outline" data-log="backup:${escapeHtml(b.id)}">复制日志</button>
+          </div>
+        </td>
       </tr>`;
     }).join("");
   }
@@ -374,10 +455,12 @@
 
   function openLog(kind, id) {
     const modal = $("#log-modal");
-    $("#log-title").textContent = `${kind === "task" ? "构建任务" : "自检"} ${id} · 子进程完整输出`;
+    const titleKind = kind === "task" ? "构建任务" : kind === "backup" ? "留包副本复制" : "自检";
+    $("#log-title").textContent = `${titleKind} ${id} · 子进程完整输出`;
     $("#log-content").textContent = "加载中…";
     modal.classList.remove("hidden");
     const url = kind === "task" ? `/api/logs/tasks/${encodeURIComponent(id)}`
+                               : kind === "backup" ? `/api/logs/backups/${encodeURIComponent(id)}`
                                : `/api/logs/checks/${encodeURIComponent(id)}`;
     api(url).then((d) => { $("#log-content").textContent = d.log || "（日志为空）"; })
       .catch((e) => { $("#log-content").textContent = `日志读取失败：${e.message}`; });
@@ -386,10 +469,12 @@
 
   // ---------------- 动作 ----------------
 
-  async function submitTask(sample, target) {
+  async function submitTask(sample, target, extra = {}) {
     try {
-      const r = await api("/api/tasks", { method: "POST", body: { sample, target } });
-      toast(`任务 ${r.task.id} 已提交（${r.task.sample_label} → ${r.task.target_label}）`, "ok");
+      const body = { sample, target, ...extra };
+      const r = await api("/api/tasks", { method: "POST", body });
+      const keepNote = r.task.dual_keep ? "，已开启双工位留包" : "";
+      toast(`任务 ${r.task.id} 已提交（${r.task.sample_label} → ${r.task.target_label}${keepNote}）`, "ok");
       await refresh();
       switchTab("pending");
       return r.task;
@@ -540,7 +625,104 @@
     toast("场景三演练完成：迟回旧自检已按代次忽略，派单资格只由新自检决定", "ok");
   }
 
-  const DEMO_RUNNERS = { scenario1, scenario2, scenario3 };
+  const DEMO_RUNNERS = { scenario1, scenario2, scenario3, scenario4 };
+
+  async function waitTaskState(tid, states, timeoutMs, label) {
+    return waitFor((st) => {
+      const x = st.tasks.find((q) => q.id === tid);
+      return x && states.includes(x.status) ? x : null;
+    }, timeoutMs, label);
+  }
+
+  async function waitBackupForTask(tid, predicate, timeoutMs = 25000, label = "留包状态") {
+    return waitFor((st) => {
+      const b = (st.backups || []).find((q) => q.task_id === tid);
+      if (!b) return null;
+      return predicate(b) ? b : null;
+    }, timeoutMs, label);
+  }
+
+  async function scenario4() {
+    demoLog("===== 场景四：双工位留包 —— 出包后跨工位复制、字节核对、故障留待补备与值班员补备 =====");
+    await ensureStationReady("A");
+    await ensureStationReady("B");
+    await stationAction("fault", "A", { enabled: false });
+    await stationAction("fault", "B", { enabled: false });
+    await stationAction("mode", "A", { mode: "fast" });
+    await stationAction("mode", "B", { mode: "fast" });
+    demoLog("① A/B 均就绪、故障开关关闭、快自检；提交勾选「双工位留包」的正常任务到 A（首包在 A，副本目标 B）");
+    const t1 = await submitTask("ok", "A", { dual_keep: true });
+    const t1done = await waitTaskState(t1.id, ["succeeded"], 15000, "A 首包构建成功");
+    demoLog(`② 构建仍按原规则派到 A 并出包成功：${t1done.artifact}`);
+    const b1 = await waitBackupForTask(t1.id, (b) => b.state === "verified", 20000, "A→B 双备完成");
+    if (b1.sha_match !== true) throw new Error("引擎核对后哈希应一致");
+    demoLog(`③ 留包 ${b1.id} 双备完成：${b1.origin_name} 首包与 ${b1.target_name} 副本经引擎独立核对字节一致`
+      + `（${b1.size_bytes}B，sha256:${(b1.replica_sha256 || "").slice(0, 16)}，第 ${b1.attempts} 次复制）`, "line-ok");
+    demoLog(`   副本路径：${b1.replica_path}`);
+
+    demoLog("④ 两工位同时出包也能互备：并行提交 →A 与 →B 两个勾选留包的任务");
+    const [ta, tb] = await Promise.all([
+      submitTask("ok", "A", { dual_keep: true }),
+      submitTask("ok", "B", { dual_keep: true }),
+    ]);
+    await Promise.all([
+      waitTaskState(ta.id, ["succeeded"], 15000, "A 首包"),
+      waitTaskState(tb.id, ["succeeded"], 15000, "B 首包"),
+    ]);
+    const [ba, bb] = await Promise.all([
+      waitBackupForTask(ta.id, (b) => b.state === "verified", 20000, "A→B 互备"),
+      waitBackupForTask(tb.id, (b) => b.state === "verified", 20000, "B→A 互备"),
+    ]);
+    if (ba.sha_match !== true || bb.sha_match !== true) throw new Error("双向互备哈希应一致");
+    demoLog(`⑤ 双向互备完成：${ba.id}（${ba.origin_name}→${ba.target_name}）与 ${bb.id}（${bb.origin_name}→${bb.target_name}）`
+      + "均字节一致；跨工位副本各自进入目标工位队列，与该工位打包/自检共用名额串行", "line-ok");
+
+    demoLog("⑥ 开启 B 的写盘故障开关，再向 A 提交留包任务（其副本目标为 B）");
+    await stationAction("fault", "B", { enabled: true });
+    const t3 = await submitTask("ok", "A", { dual_keep: true });
+    const t3done = await waitTaskState(t3.id, ["succeeded"], 15000, "故障期间 A 首包成功");
+    demoLog(`⑦ 首包任务 ${t3.id} 在原工位 A 构建成功、成功结果保留：${t3done.artifact}`, "line-ok");
+    const b3 = await waitBackupForTask(t3.id, (b) => b.state === "waiting" && b.linked_check_id,
+      20000, "副本失败转待补");
+    const lc = await waitFor((st) => st.checks.find((c) => c.id === b3.linked_check_id && c.state === "finished"),
+      20000, "B 副本失败联动自检完成");
+    if (lc.result !== "fail") throw new Error("B 写盘故障下联动自检应失败");
+    await waitFor((st) => stationById("B").status === "isolated", 8000, "B 隔离");
+    await refresh({ silent: true });
+    const b3now = state.backups.find((b) => b.id === b3.id);
+    demoLog(`⑧ B 的副本写盘真实失败（exit=2，受 B 故障开关控制）→ 联动自检 ${lc.id} 失败 → B 已隔离；`
+      + `留包 ${b3.id} 转为「待补备」`, "line-err");
+    demoLog(`   待补原因：${b3now.pending_reason || b3now.blocker || "（无）"}`);
+
+    const t4 = await submitTask("ok", "A");
+    await waitTaskState(t4.id, ["succeeded"], 15000, "B 不可用期间 A 接单");
+    demoLog(`⑨ 目标 B 不可用期间，原工位 A 照常接单：普通任务 ${t4.id} 在 A 打包成功`, "line-ok");
+
+    try {
+      await api(`/api/backups/${b3.id}/replica`, { method: "POST", body: {} });
+      throw new Error("B 未恢复时补备应当被服务端拒绝");
+    } catch (e) {
+      demoLog(`⑩ 恢复前尝试「从原包补备」被引擎 409 拒绝：${e.message}`, "line-info");
+    }
+
+    demoLog("⑪ 修复 B：关闭写盘故障开关 → 重置 B，等待故障后的有效新自检通过、B 恢复接单");
+    await stationAction("fault", "B", { enabled: false });
+    const rc = await stationAction("reset", "B");
+    await waitFor((st) => stationById("B").status === "ready", 20000, "B 重置自检通过恢复");
+    await waitBackupForTask(t3.id, (b) => b.can_supplement === true, 8000, "补备门槛就绪");
+    demoLog(`⑫ B 已恢复（重置新自检 ${rc.check.id} 通过，代次 #${rc.station.epoch}），`
+      + `留包 ${b3.id} 的「从原包补备」按钮已可点击`, "line-ok");
+
+    const r = await api(`/api/backups/${b3.id}/replica`, { method: "POST", body: {} });
+    demoLog(`⑬ 值班员对 ${b3.id} 发起补备：直接复用 A 的原包，第 ${r.backup.attempts} 次复制，无需重跑构建`);
+    const b3f = await waitBackupForTask(t3.id, (b) => b.state === "verified", 20000, "补备双备完成");
+    if (b3f.sha_match !== true) throw new Error("补备后两份文件哈希应一致");
+    demoLog(`⑭ 补备完成，引擎核对两份实际文件字节一致：${b3f.size_bytes}B，`
+      + `sha256:${(b3f.replica_sha256 || "").slice(0, 16)}（第 ${b3f.attempts} 次复制）`, "line-ok");
+    demoLog(`   副本路径：${b3f.replica_path}`);
+    switchTab("backups");
+    toast("场景四演练完成：互备字节一致；故障留包已在目标恢复并通过有效自检后从原包补备", "ok");
+  }
 
   // ---------------- 事件绑定 ----------------
 
@@ -548,9 +730,11 @@
     e.preventDefault();
     const sample = $("#f-sample").value;
     const target = $("#f-target").value;
+    const dualKeep = $("#f-dual-keep").checked;
     const btn = e.target.querySelector('button[type="submit"]');
     btn.disabled = true;
-    try { await submitTask(sample, target); } finally { btn.disabled = false; }
+    try { await submitTask(sample, target, { dual_keep: dualKeep }); }
+    finally { btn.disabled = false; }
   });
 
   $$(".tab").forEach((tab) => tab.addEventListener("click", () => {
@@ -607,6 +791,35 @@
   });
 
   document.addEventListener("click", async (e) => {
+    const supBtn = e.target.closest("button[data-supplement]");
+    if (supBtn) {
+      const id = supBtn.dataset.supplement;
+      supBtn.disabled = true;
+      try {
+        const r = await api(`/api/backups/${encodeURIComponent(id)}/replica`,
+          { method: "POST", body: {} });
+        toast(`留包 ${id} 补备已开始（第 ${r.backup.attempts} 次复制，复用原包不重跑构建）`, "ok");
+        await refresh();
+        switchTab("backups");
+      } catch (err) {
+        toast(err.message, "err");
+        supBtn.disabled = false;
+        await refresh();
+      }
+      return;
+    }
+    const gotoBk = e.target.closest("[data-goto-backup]");
+    if (gotoBk) {
+      switchTab("backups");
+      renderBackups();
+      return;
+    }
+    const gotoTask = e.target.closest("[data-goto-task]");
+    if (gotoTask) {
+      switchTab("tasks");
+      renderTasks();
+      return;
+    }
     const reBtn = e.target.closest("button[data-reassign]");
     if (reBtn) {
       try {

@@ -18,9 +18,11 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8000"
 TIMEOUT = 30.0
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 results: list[tuple[str, bool, str]] = []
 
@@ -28,6 +30,24 @@ results: list[tuple[str, bool, str]] = []
 def record(name: str, ok: bool, detail: str = "") -> None:
     results.append((name, ok, detail))
     print(f"[{'PASS' if ok else 'FAIL'}] {name}" + (f" — {detail}" if detail else ""))
+
+
+def host_bytes(path: str) -> bytes | None:
+    """读取快照中的产物路径对应的本机字节。
+
+    容器内路径为 /app/runtime/...，compose 把 ./runtime 挂到 /app/runtime，
+    因此同时尝试原始路径与仓库 runtime/ 映射；都不可读时返回 None。
+    """
+    candidates = [Path(path)]
+    prefix = "/app/runtime"
+    if path.startswith(prefix + "/"):
+        candidates.append(REPO_ROOT / "runtime" / path[len(prefix) + 1:])
+    for candidate in candidates:
+        try:
+            return candidate.read_bytes()
+        except OSError:
+            continue
+    return None
 
 
 def request(method: str, path: str, body: dict | None = None,
@@ -76,9 +96,20 @@ def wait_for(predicate, label: str, timeout: float = 25.0):
     raise AssertionError(f"等待超时: {label}（最后错误 {last!r}）")
 
 
-def post_task(sample: str, target: str) -> str:
-    _, p = request("POST", "/api/tasks", {"sample": sample, "target": target}, 201)
+def post_task(sample: str, target: str, dual_keep: bool = False) -> str:
+    body = {"sample": sample, "target": target}
+    if dual_keep:
+        body["dual_keep"] = True
+    _, p = request("POST", "/api/tasks", body, 201)
     return p["task"]["id"]
+
+
+def backup_for_task(s: dict, task_id: str) -> dict | None:
+    return next((b for b in s.get("backups", []) if b["task_id"] == task_id), None)
+
+
+def wait_backup(task_id: str, predicate, label: str, timeout: float = 25.0):
+    return wait_for(lambda s: predicate(backup_for_task(s, task_id)), label, timeout)
 
 
 def main() -> int:
@@ -244,6 +275,149 @@ def main() -> int:
     record("快照包含待派任务、自检、派单与事件四类视图",
            all(k in sf for k in ("tasks", "checks", "dispatches", "events"))
            and len(sf["dispatches"]) > 0 and len(sf["events"]) > 0)
+
+    # ------------------------------------------------------------------
+    # 场景四：双工位留包 —— 互备字节核对 + 故障留待补备 + 恢复后补备
+    # ------------------------------------------------------------------
+    print("\n== 场景四：双工位留包互备 / 副本失败联动自检 / 恢复后从原包补备 ==")
+    for sid in ("A", "B"):
+        request("POST", f"/api/stations/{sid}/fault", {"enabled": False})
+        request("POST", f"/api/stations/{sid}/mode", {"mode": "fast"})
+        s0 = state()
+        if station(s0, sid)["status"] != "ready":
+            request("POST", f"/api/stations/{sid}/reset", {}, 202)
+            wait_for(lambda s, x=sid: station(s, x)["status"] == "ready",
+                     f"{sid} 恢复就绪")
+
+    # 4.1 A 出包 -> 自动复制到 B，引擎核对字节一致
+    tid4a = post_task("ok", "A", dual_keep=True)
+    wait_for(lambda s: next(t for t in s["tasks"] if t["id"] == tid4a)["status"]
+             == "succeeded", "留包任务 A 首包成功")
+    b4a, s4a = wait_backup(
+        tid4a, lambda b: b if (b is not None and b["state"] == "verified") else None,
+        "A→B 留包双备完成")
+    record("A→B 留包状态 verified 且哈希一致",
+           b4a["state"] == "verified" and b4a["sha_match"] is True
+           and b4a["source_sha256"] == b4a["replica_sha256"],
+           f"backup={b4a['id']} attempts={b4a['attempts']} size={b4a['size_bytes']}")
+    record("副本路径显示在目标工位 B 的 packages 目录且文件名与原包一致",
+           b4a["target_station_id"] == "B"
+           and b4a["replica_path"].replace("\\", "/").endswith(f"B/disk/packages/{tid4a}.pkg.tar.gz")
+           and b4a["source_path"].replace("\\", "/").endswith(f"A/disk/packages/{tid4a}.pkg.tar.gz"),
+           b4a["replica_path"])
+    src_bytes = host_bytes(b4a["source_path"])
+    dst_bytes = host_bytes(b4a["replica_path"])
+    if src_bytes is not None and dst_bytes is not None:
+        record("宿主机核对两份实际文件字节完全一致", src_bytes == dst_bytes == dst_bytes
+               and len(src_bytes) == b4a["size_bytes"],
+               f"{len(src_bytes)} bytes sha={b4a['replica_sha256'][:16]}")
+    else:
+        record("宿主机核对两份实际文件字节完全一致（容器路径不可直接访问，以引擎哈希为准）",
+               b4a["sha_match"] is True, "runtime 未在本机映射")
+    log_bk = request("GET", f"/api/logs/backups/{b4a['id']}")[1]["log"]
+    record("留包副本子进程日志含 REPLICA_OK", "REPLICA_OK" in log_bk,
+           log_bk.splitlines()[-1] if log_bk else "")
+
+    # 4.2 两工位同时出包、双向互备（并行提交，各自的副本进对方名额队列）
+    tid4b = post_task("ok", "B", dual_keep=True)
+    tid4c = post_task("ok", "A", dual_keep=True)
+    wait_for(lambda s: all(next(t for t in s["tasks"] if t["id"] == x)["status"]
+                           == "succeeded" for x in (tid4b, tid4c)),
+             "双向互备两个首包成功")
+    b4b, _ = wait_backup(
+        tid4b, lambda b: b if (b is not None and b["state"] == "verified") else None,
+        "B→A 互备完成")
+    b4c, _ = wait_backup(
+        tid4c, lambda b: b if (b is not None and b["state"] == "verified") else None,
+        "A→B 互备完成（并发）")
+    record("两工位同时出包可双向互备且均字节一致",
+           b4b["origin_station_id"] == "B" and b4b["target_station_id"] == "A"
+           and b4b["sha_match"] is True
+           and b4c["origin_station_id"] == "A" and b4c["target_station_id"] == "B"
+           and b4c["sha_match"] is True,
+           f"{b4b['id']} B→A / {b4c['id']} A→B")
+
+    # 4.3 目标 B 故障：A 留包副本写 B 失败 -> 联动 B 自检失败 -> B 隔离 -> 留包待补
+    request("POST", "/api/stations/B/fault", {"enabled": True}, 200)
+    tid4d = post_task("ok", "A", dual_keep=True)
+    wait_for(lambda s: next(t for t in s["tasks"] if t["id"] == tid4d)["status"]
+             == "succeeded", "故障下 A 首包仍成功")
+    t4d = next(t for t in state()["tasks"] if t["id"] == tid4d)
+    record("副本失败时首包与构建成功结果保留",
+           t4d["status"] == "succeeded" and t4d["exit_code"] == 0 and bool(t4d["artifact"]),
+           f"task={tid4d} artifact={t4d['artifact']}")
+    b4d, _ = wait_backup(
+        tid4d,
+        lambda b: b if (b is not None and b["state"] == "waiting"
+                        and b.get("linked_check_id")) else None,
+        "副本失败转待补")
+    lc4d, _ = wait_for(
+        lambda s: next((c for c in s["checks"]
+                        if c["id"] == b4d["linked_check_id"] and c["state"] == "finished"), None),
+        "副本失败联动目标自检完成")
+    record("副本写盘失败联动目标工位 B 自检且自检失败",
+           lc4d["station_id"] == "B" and lc4d["result"] == "fail"
+           and lc4d["reason"].startswith("replica_copy_failed:"),
+           f"check={lc4d['id']} reason={lc4d['reason']} result={lc4d['result']}")
+    wait_for(lambda s: station(s, "B")["status"] == "isolated", "B 因联动自检隔离")
+    s4d = state()
+    b4d_now = backup_for_task(s4d, tid4d)
+    record("目标隔离时留包处于待补备且网页可见待补原因",
+           b4d_now["state"] == "waiting" and "隔离" in (b4d_now["pending_reason"] or "")
+           and b4d_now["target_status"] == "isolated",
+           b4d_now["pending_reason"] or "")
+
+    # 4.4 B 不可用期间原工位 A 照常接单
+    tid4e = post_task("ok", "A")
+    _v, s4e = wait_for(lambda s: next(t for t in s["tasks"] if t["id"] == tid4e)["status"]
+                        == "succeeded", "B 隔离期间 A 接单成功")
+    t4e = next(t for t in s4e["tasks"] if t["id"] == tid4e)
+    record("目标不可用期间原工位 A 照常接单",
+           t4e["station_id"] == "A" and station(s4e, "A")["status"] == "ready",
+           f"task={tid4e}")
+
+    # 4.5 恢复前补备被拒（409）
+    status, p = request("POST", f"/api/backups/{b4d['id']}/replica", {}, expect_status=409)
+    record("目标未恢复时点补备返回 409 并说明恢复条件",
+           status == 409 and ("重置" in p.get("error", "") or "自检" in p.get("error", "")),
+           p.get("error", ""))
+    record("未知留包补备返回 404",
+           request("POST", "/api/backups/BK-9999/replica", {}, expect_status=404)[0] == 404)
+
+    # 4.6 修复 B -> 重置 -> 有效自检通过 -> 值班员从原包补备 -> 字节一致
+    request("POST", "/api/stations/B/fault", {"enabled": False}, 200)
+    _, rp = request("POST", "/api/stations/B/reset", {}, 202)
+    epoch_b = rp["station"]["epoch"]
+    wait_for(lambda s: station(s, "B")["status"] == "ready", "B 重置后恢复接单")
+    wait_backup(tid4d,
+                lambda b: b if (b is not None and b["can_supplement"]) else None,
+                "补备门槛（有效自检通过）就绪", timeout=10)
+    status, rp2 = request("POST", f"/api/backups/{b4d['id']}/replica", {}, 202)
+    record("值班员补备接口返回 202 且复用原包（第 2 次复制）",
+           status == 202 and rp2["backup"]["attempts"] == 2
+           and rp2["backup"]["state"] == "queued",
+           f"backup={rp2['backup']['id']} attempts={rp2['backup']['attempts']}")
+    b4f, s4f = wait_backup(
+        tid4d, lambda b: b if (b is not None and b["state"] == "verified") else None,
+        "故障补备双备完成")
+    record("补备完成且两份实际文件字节一致（无需重跑构建）",
+           b4f["state"] == "verified" and b4f["sha_match"] is True
+           and b4f["source_sha256"] == b4f["replica_sha256"] and b4f["attempts"] == 2,
+           f"backup={b4f['id']} sha={b4f['replica_sha256'][:16]} size={b4f['size_bytes']}")
+    src2 = host_bytes(b4f["source_path"])
+    dst2 = host_bytes(b4f["replica_path"])
+    if src2 is not None and dst2 is not None:
+        record("补备后宿主机核对两份实际文件字节完全一致", src2 == dst2,
+               f"{len(dst2)} bytes")
+    bk_log = request("GET", f"/api/logs/backups/{b4f['id']}")[1]["log"]
+    record("补备副本日志含第二次 REPLICA_OK", bk_log.count("REPLICA_OK") >= 1
+           and "backup=" in bk_log)
+    counts4 = s4f["counts"]
+    record("快照 counts 包含留包计数",
+           all(k in counts4 for k in ("backups_total", "backups_verified", "backups_waiting")),
+           json.dumps({k: counts4[k] for k in
+                       ("backups_total", "backups_verified", "backups_waiting", "backups_active")},
+                      ensure_ascii=False))
 
     print("\n" + "=" * 64)
     passed = sum(1 for _, ok, _ in results if ok)

@@ -75,8 +75,9 @@ def create_app(manager: Optional[StationManager] = None) -> Flask:
         data = request.get_json(silent=True) or {}
         sample = data.get("sample", "ok")
         target = data.get("target", "auto")
+        dual_keep = bool(data.get("dual_keep", False))
         try:
-            task = manager_of().create_task(sample, target)
+            task = manager_of().create_task(sample, target, dual_keep=dual_keep)
         except ValueError as exc:
             raise ApiError(400, str(exc)) from exc
         return jsonify({"ok": True, "task": manager_of()._task_dict(task)}), 201
@@ -123,6 +124,13 @@ def create_app(manager: Optional[StationManager] = None) -> Flask:
         task = manager_of().reassign_task(task_id, target)
         return jsonify({"ok": True, "task": manager_of()._task_dict(task)})
 
+    @app.post("/api/backups/<backup_id>/replica")
+    def supplement_backup(backup_id: str):
+        """值班员从原包补备：目标恢复且有效自检通过后，重新复制副本。"""
+        bk = manager_of().retry_backup(backup_id)
+        return jsonify({"ok": True,
+                        "backup": manager_of()._backup_dict(bk)}), 202
+
     @app.get("/api/logs/tasks/<task_id>")
     def task_log(task_id: str):
         return jsonify({"ok": True, "kind": "task", "id": task_id,
@@ -132,6 +140,11 @@ def create_app(manager: Optional[StationManager] = None) -> Flask:
     def check_log(check_id: str):
         return jsonify({"ok": True, "kind": "check", "id": check_id,
                         "log": manager_of().read_log("check", check_id)})
+
+    @app.get("/api/logs/backups/<backup_id>")
+    def backup_log(backup_id: str):
+        return jsonify({"ok": True, "kind": "backup", "id": backup_id,
+                        "log": manager_of().read_log("backup", backup_id)})
 
     return app
 

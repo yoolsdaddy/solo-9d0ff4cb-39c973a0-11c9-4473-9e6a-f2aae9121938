@@ -7,3 +7,5 @@ venv/
 runtime/
 *.log
 .DS_Store
+# 本地自测工具链（用户态 pip / jsdom 等，不属于交付物）
+.tooling/
