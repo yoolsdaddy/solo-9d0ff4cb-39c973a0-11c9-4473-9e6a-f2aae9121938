@@ -1,0 +1,19 @@
+services:
+  ci-station-watch:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ci-dual-station-watch:latest
+    container_name: ci-dual-station-watch
+    ports:
+      - "8000:8000"
+    environment:
+      # 网页演示用默认节奏：快自检 1.2s，慢自检 8s（足够演示重置竞态窗口）
+      CI_CHECK_FAST_SECONDS: "1.2"
+      CI_CHECK_SLOW_SECONDS: "8"
+      CI_BUILD_STEP_DELAY: "0.06"
+      CI_JOB_TIMEOUT: "120"
+    volumes:
+      # 工位“磁盘”产物与子进程完整日志落到宿主机，便于核对
+      - ./runtime:/app/runtime
+    restart: unless-stopped

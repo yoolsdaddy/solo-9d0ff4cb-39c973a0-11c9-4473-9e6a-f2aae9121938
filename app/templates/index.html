@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>双工位 CI 打包值守台</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo-badge">CI<br>双工位</div>
+      <div>
+        <h1>双工位 CI 打包值守台</h1>
+        <p class="subtitle">打包 / 自检均为本地子进程，每工位共用一个执行名额 · 失败联动同工位自检 · 代次防护迟回结论</p>
+      </div>
+    </div>
+    <div class="top-status">
+      <span class="conn"><span id="health-dot" class="dot dot-ok"></span><span id="health-text">连接中…</span></span>
+      <span class="clock" id="clock">--:--:--</span>
+      <span class="refresh-tag">1s 自动刷新</span>
+    </div>
+  </header>
+
+  <section class="guide card">
+    <details open>
+      <summary>📋 值班演示剧本（点击折叠）｜一键演练会真实调用本页全部接口</summary>
+      <div class="scenario-grid">
+        <article class="scenario">
+          <h3>场景一 · 坏样例 ≠ 工位故障</h3>
+          <p>向 <b>工位 A</b> 提交「会失败的打包样例」→ 构建失败结果被保留 → 自动同工位自检通过 → A 继续接单；再提交正常样例成功，证明工位无故障。</p>
+          <button class="btn btn-outline" data-demo="scenario1">▶ 一键演练场景一</button>
+        </article>
+        <article class="scenario">
+          <h3>场景二 · 写盘故障 → 隔离 → B 接单 → 重置恢复</h3>
+          <p>开启 A 的「写盘故障注入」，用<b>正常样例</b>核实 A → 构建与自检写探针均失败 → A 隔离；任务全部派给 B 并成功；关闭故障开关后重置 A，新自检通过恢复派单。</p>
+          <button class="btn btn-outline" data-demo="scenario2">▶ 一键演练场景二</button>
+        </article>
+        <article class="scenario">
+          <h3>场景三 · 重置前自检迟回竞态</h3>
+          <p>A 开「慢自检 + 写盘故障」触发旧自检（代次 1）；自检在途时重置 A（代次 2）、关故障并切快检；旧自检迟回失败但被标记 <code>stale</code> 忽略，新自检通过后 A 才恢复。</p>
+          <button class="btn btn-outline" data-demo="scenario3">▶ 一键演练场景三</button>
+        </article>
+      </div>
+      <div id="scenario-log" class="scenario-log" aria-live="polite"></div>
+    </details>
+  </section>
+
+  <section class="submit-bar card">
+    <form id="task-form" class="task-form">
+      <label class="field">
+        <span>打包样例</span>
+        <select id="f-sample">
+          <option value="ok">正常打包样例（期望成功）</option>
+          <option value="fail">会失败的打包样例（清单缺陷）</option>
+        </select>
+      </label>
+      <label class="field">
+        <span>派单目标</span>
+        <select id="f-target">
+          <option value="auto">自动派单（按工位负载选择）</option>
+          <option value="A">指定工位 A</option>
+          <option value="B">指定工位 B</option>
+        </select>
+      </label>
+      <button type="submit" class="btn btn-primary">提交打包任务</button>
+      <span class="form-hint">规则：普通任务失败 → 安排同工位自检；自检通过则<b>保留本次构建失败结果</b>且工位继续接单；自检失败才<b>隔离</b>该工位，另一工位照常接单。</span>
+    </form>
+  </section>
+
+  <main>
+    <section id="stations" class="station-grid" aria-label="工位状态"></section>
+
+    <section class="panel card">
+      <nav class="tabs" role="tablist">
+        <button class="tab active" data-tab="pending" role="tab">待派任务 <span class="badge badge-warn" id="badge-pending">0</span></button>
+        <button class="tab" data-tab="tasks" role="tab">构建任务 <span class="badge" id="badge-tasks">0</span></button>
+        <button class="tab" data-tab="checks" role="tab">自检记录 <span class="badge" id="badge-checks">0</span></button>
+        <button class="tab" data-tab="dispatches" role="tab">实际派单 <span class="badge" id="badge-dispatches">0</span></button>
+        <button class="tab" data-tab="events" role="tab">事件流水 <span class="badge" id="badge-events">0</span></button>
+      </nav>
+
+      <div class="tab-body">
+        <div class="pane" data-pane="pending">
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>任务</th><th>样例</th><th>目标</th><th>状态/说明</th><th>操作</th></tr></thead>
+              <tbody id="tbody-pending"></tbody>
+            </table>
+          </div>
+          <p class="empty-hint" id="empty-pending">当前没有待派任务 —— 提交的任务会在 0.4s 内被派单器分配。</p>
+        </div>
+
+        <div class="pane hidden" data-pane="tasks">
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>任务</th><th>样例</th><th>派往</th><th>状态</th><th>结论/退出码</th><th>时间</th><th>日志</th></tr></thead>
+              <tbody id="tbody-tasks"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="pane hidden" data-pane="checks">
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>自检</th><th>工位/代次</th><th>触发原因</th><th>档位</th><th>状态/结论</th><th>迟回</th><th>PID</th><th>时间</th><th>日志</th></tr></thead>
+              <tbody id="tbody-checks"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="pane hidden" data-pane="dispatches">
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>派单号</th><th>任务</th><th>工位</th><th>方式</th><th>派单依据</th><th>时间</th></tr></thead>
+              <tbody id="tbody-dispatches"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="pane hidden" data-pane="events">
+          <ul class="event-list" id="event-list"></ul>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>Flask + 原生 JS · 引擎线程内启动 <code>package_build.py</code> / <code>station_check.py</code> 子进程</span>
+    <span>Docker Compose：<code>docker compose up --build</code> → http://localhost:8000</span>
+  </footer>
+
+  <div id="log-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="log-title">子进程日志</h3>
+        <button id="log-close" class="icon-btn" aria-label="关闭">×</button>
+      </div>
+      <pre id="log-content" class="log-pre">加载中…</pre>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
